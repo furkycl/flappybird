@@ -42,6 +42,14 @@
     shadow: 'rgba(0,0,0,0.15)'
   };
 
+  // Bird skins (body/beak); can be cycled with C
+  const skins = [
+    { body: '#ffd166', beak: '#ff9f1c' }, // classic
+    { body: '#6ee7b7', beak: '#10b981' }, // mint
+    { body: '#93c5fd', beak: '#3b82f6' }, // blue
+    { body: '#fca5a5', beak: '#ef4444' }  // red
+  ];
+
   // Game state
   const State = {
     Ready: 'ready',
@@ -78,10 +86,16 @@
       bird,
       pipes: [], // { x, gapY, gapH }
       sincePipe: 0,
+      coins: [], // { x, y, r }
+      coinsTotal: 0,
       powerUps: [], // { x, y, t, r }
       sincePU: 0,
       nextPU: rand(7, 12),
       effects: { shield: 0, slow: 0, shrink: 0 },
+      combo: 0,
+      maxCombo: 0,
+      floaters: [], // { x, y, text, t, life }
+      skinIndex: Number(localStorage.getItem('flappySkin') || 0) % skins.length,
       score: 0,
       best: Number(localStorage.getItem('flappyBest') || 0),
       groundHeight,
@@ -133,6 +147,11 @@
       // small jump in theme timer to switch palette quickly
       game.themeT += 5;
     }
+    if (e.code === 'KeyC') {
+      // cycle bird skin
+      game.skinIndex = (game.skinIndex + 1) % skins.length;
+      try { localStorage.setItem('flappySkin', String(game.skinIndex)); } catch {}
+    }
   });
   canvas.addEventListener('mousedown', flap);
   canvas.addEventListener('touchstart', (e) => { e.preventDefault(); flap(); }, { passive: false });
@@ -174,6 +193,11 @@
       const maxY = VIRTUAL_H - groundHeight - margin - gapH;
       const gapY = rand(margin, maxY);
       game.pipes.push({ x: VIRTUAL_W + 40, gapY, gapH, passed: false });
+      // chance to spawn a coin in the gap
+      if (Math.random() < 0.45) {
+        const cy = gapY + gapH / 2;
+        game.coins.push({ x: VIRTUAL_W + 40 + game.cfg.pipeWidth + 30, y: cy, r: 7, taken: false });
+      }
     }
     for (const p of game.pipes) {
       p.x -= curSpeed * dt;
@@ -183,16 +207,46 @@
       game.pipes.shift();
     }
 
-    // Scoring
+    // Scoring + Perfect check
     for (const p of game.pipes) {
       if (!p.passed && p.x + cfg.pipeWidth < bird.x - bird.r) {
         p.passed = true;
-        game.score += 1;
-        sfxScore();
+        let gained = 1;
+        const center = p.gapY + p.gapH / 2;
+        const tol = 12; // perfect window
+        if (Math.abs(bird.y - center) <= tol) {
+          game.combo += 1;
+          game.maxCombo = Math.max(game.maxCombo, game.combo);
+          gained += 1; // bonus point
+          addFloater(bird.x, bird.y - 20, `Perfect +1 (x${game.combo})`);
+          sfxPerfect();
+          vibrate(20);
+        } else {
+          game.combo = 0;
+          sfxScore();
+        }
+        game.score += gained;
         if (game.score > game.best) {
           game.best = game.score;
           localStorage.setItem('flappyBest', String(game.best));
         }
+      }
+    }
+
+    // Coins move / pickup
+    for (const c of game.coins) c.x -= curSpeed * dt;
+    while (game.coins.length && game.coins[0].x < -40) game.coins.shift();
+    for (let i = 0; i < game.coins.length; i++) {
+      const c = game.coins[i];
+      const dx = bird.x - c.x, dy = bird.y - c.y;
+      const rr = (bird.r + c.r) * (bird.r + c.r);
+      if (dx * dx + dy * dy <= rr) {
+        game.coinsTotal += 1;
+        addFloater(c.x, c.y - 12, '+1 coin');
+        sfxCoin();
+        vibrate(15);
+        game.coins.splice(i, 1);
+        i--;
       }
     }
 
@@ -239,6 +293,7 @@
         game.state = State.GameOver;
         game.shakeT = 0.5;
         sfxHit();
+        vibrate(60);
       }
     }
 
@@ -336,6 +391,11 @@
       drawPU(u);
     }
 
+    // Coins
+    for (const c of game.coins) {
+      drawCoin(c);
+    }
+
     // Bird (shadow)
     ctx.beginPath();
     ctx.fillStyle = colors.shadow;
@@ -349,7 +409,8 @@
     ctx.rotate(angle);
     // body
     ctx.beginPath();
-    ctx.fillStyle = colors.bird;
+    const skin = skins[game.skinIndex % skins.length] || skins[0];
+    ctx.fillStyle = skin.body || colors.bird;
     ctx.arc(0, 0, game.bird.r, 0, Math.PI * 2);
     ctx.fill();
     // wing
@@ -367,7 +428,7 @@
     ctx.arc(6, -4, 3, 0, Math.PI * 2);
     ctx.fill();
     // beak
-    ctx.fillStyle = colors.birdBeak;
+    ctx.fillStyle = skin.beak || colors.birdBeak;
     ctx.beginPath();
     ctx.moveTo(game.bird.r, 0);
     ctx.lineTo(game.bird.r + 12, -4);
@@ -388,12 +449,14 @@
       ctx.fillText('P: Duraklat', VIRTUAL_W - 16, 20);
       // Active effects HUD
       drawEffectsHUD();
+      // Coins HUD (top-left under effects)
+      drawCoinsHUD();
     } else if (game.state === State.Ready) {
-      drawBanner('Başlamak için tıkla/Space', `En iyi: ${game.best}`);
+      drawBanner('Başlamak için tıkla/Space', `En iyi: ${game.best}  —  Coin: ${game.coinsTotal}`, 'C: Kuş rengi değiştir');
     } else if (game.state === State.Paused) {
       drawBanner('Duraklatıldı', `Skor: ${game.score}`, 'Devam: P  —  Zıpla: Space');
     } else if (game.state === State.GameOver) {
-      drawBanner('Oyun Bitti', `Skor: ${game.score}  —  En iyi: ${game.best}`, 'Yeniden başlat: tıkla/Space');
+      drawBanner('Oyun Bitti', `Skor: ${game.score}  —  En iyi: ${game.best}`, `Max Kombo: ${game.maxCombo}  —  Coin: ${game.coinsTotal}`);
     }
 
     function drawBanner(title, subtitle, hint) {
@@ -413,6 +476,9 @@
         ctx.fillText(hint, VIRTUAL_W / 2, by + 110);
       }
     }
+
+    // Floaters overlay
+    drawFloaters(dt);
 
     ctx.restore();
   }
@@ -475,6 +541,63 @@
     while (game.clouds.length && game.clouds[0].x < -80) game.clouds.shift();
   }
 
+  function addFloater(x, y, text, life = 0.9) {
+    game.floaters.push({ x, y, text, t: 0, life });
+  }
+
+  function drawFloaters(dt) {
+    for (let i = 0; i < game.floaters.length; i++) {
+      const f = game.floaters[i];
+      f.t += dt;
+      const a = 1 - f.t / f.life;
+      const dy = -28 * (f.t / f.life);
+      ctx.globalAlpha = Math.max(0, a);
+      ctx.fillStyle = '#0b1020';
+      ctx.font = '700 14px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(f.text, f.x, f.y + dy);
+      ctx.globalAlpha = 1;
+      if (f.t >= f.life) { game.floaters.splice(i, 1); i--; }
+    }
+  }
+
+  function drawCoin(c) {
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    const g = ctx.createLinearGradient(0, -c.r, 0, c.r);
+    g.addColorStop(0, '#fff3b0');
+    g.addColorStop(1, '#fbbf24');
+    ctx.fillStyle = g;
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(0, 0, c.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#b45309';
+    ctx.font = '700 10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('¢', 0, 1);
+    ctx.restore();
+  }
+
+  function drawCoinsHUD() {
+    const x = 12, y = 14 + 3 * 26; // leave room under effects (approx)
+    // bubble
+    const text = String(game.coinsTotal);
+    ctx.font = '700 14px system-ui, sans-serif';
+    const w = Math.max(54, ctx.measureText(text).width + 26);
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+    roundRect(ctx, x, y, w, 24, 10, true, true);
+    // coin icon
+    drawCoin({ x: x + 12, y: y + 12, r: 7 });
+    ctx.fillStyle = '#0b1020';
+    ctx.textAlign = 'left';
+    ctx.fillText(text, x + 24, y + 16);
+  }
+
   // Simple WebAudio SFX
   let audioCtx = null;
   function ensureAudio() {
@@ -503,6 +626,12 @@
   function sfxHit() { beep(180, 'sawtooth', 0.18, 0.2); }
   function sfxPickup() { beep(900, 'triangle', 0.07, 0.16); }
   function sfxShieldBreak() { beep(320, 'square', 0.12, 0.2); }
+  function sfxCoin() { beep(700, 'sine', 0.06, 0.16); }
+  function sfxPerfect() { beep(980, 'square', 0.05, 0.14); }
+
+  function vibrate(ms) {
+    try { if (navigator.vibrate) navigator.vibrate(ms); } catch {}
+  }
 
   function applyPowerUp(t) {
     sfxPickup();
