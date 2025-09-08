@@ -53,12 +53,13 @@
   let game = null;
 
   function newGame() {
-    const groundHeight = 110; // virtual px
+    const groundHeight = 130; // virtual px (biraz daha yüksek çimen)
 
     const bird = {
       x: 120,
       y: VIRTUAL_H / 2,
-      r: 16, // radius
+      r: 16, // radius (effectlerle değişebilir)
+      baseR: 16,
       vy: 0,
     };
 
@@ -77,6 +78,10 @@
       bird,
       pipes: [], // { x, gapY, gapH }
       sincePipe: 0,
+      powerUps: [], // { x, y, t, r }
+      sincePU: 0,
+      nextPU: rand(7, 12),
+      effects: { shield: 0, slow: 0, shrink: 0 },
       score: 0,
       best: Number(localStorage.getItem('flappyBest') || 0),
       groundHeight,
@@ -146,16 +151,22 @@
     bird.vy += cfg.gravity * dt;
     bird.y += bird.vy * dt;
 
-    // Difficulty scaling based on score
+    // Effects timers and application
+    if (game.effects.slow > 0) game.effects.slow = Math.max(0, game.effects.slow - dt);
+    if (game.effects.shrink > 0) game.effects.shrink = Math.max(0, game.effects.shrink - dt);
+    bird.r = game.effects.shrink > 0 ? Math.round(bird.baseR * 0.75) : bird.baseR;
+
+    // Difficulty scaling based on score (biraz yumuşatıldı)
     const diff = Math.min(1, game.score / 30);
-    const curSpeed = cfg.pipeSpeed + diff * 160; // up to +160
-    const gapMin = Math.max(110, cfg.pipeGapMin - diff * 40);
-    const gapMax = Math.max(gapMin + 10, cfg.pipeGapMax - diff * 60);
+    let curSpeed = cfg.pipeSpeed + diff * 90; // up to +90
+    if (game.effects.slow > 0) curSpeed *= 0.6; // yavaşlatma güçlendirmesi
+    const gapMin = Math.max(120, cfg.pipeGapMin - diff * 20);
+    const gapMax = Math.max(gapMin + 10, cfg.pipeGapMax - diff * 30);
     game.themeT += dt * 0.25;
 
     // Pipes
     game.sincePipe += dt;
-    const spawnEvery = Math.max(0.9, cfg.pipeEvery - diff * 0.45);
+    const spawnEvery = Math.max(1.1, cfg.pipeEvery - diff * 0.3);
     if (game.sincePipe >= spawnEvery) {
       game.sincePipe = 0;
       const gapH = rand(gapMin, gapMax);
@@ -185,11 +196,50 @@
       }
     }
 
+    // Power-ups spawn/move/pick
+    game.sincePU += dt;
+    if (game.sincePU >= game.nextPU) {
+      game.sincePU = 0;
+      game.nextPU = rand(7, 12);
+      const types = ['shield', 'slow', 'shrink'];
+      const t = weightedPick([
+        ['shield', 0.4],
+        ['slow', 0.35],
+        ['shrink', 0.25]
+      ]);
+      const margin = 50;
+      const y = rand(margin, VIRTUAL_H - groundHeight - margin);
+      game.powerUps.push({ x: VIRTUAL_W + 50, y, t, r: 12 });
+    }
+    for (const u of game.powerUps) {
+      u.x -= curSpeed * 0.6 * dt; // borulardan biraz daha yavaş
+    }
+    while (game.powerUps.length && game.powerUps[0].x < -40) game.powerUps.shift();
+    // pickup check (circle distance)
+    for (let i = 0; i < game.powerUps.length; i++) {
+      const u = game.powerUps[i];
+      const dx = (bird.x - u.x), dy = (bird.y - u.y);
+      const rr = (bird.r + u.r) * (bird.r + u.r);
+      if (dx * dx + dy * dy <= rr) {
+        applyPowerUp(u.t);
+        game.powerUps.splice(i, 1);
+        i--;
+      }
+    }
+
     // Collisions
     if (collides()) {
-      game.state = State.GameOver;
-      game.shakeT = 0.5;
-      sfxHit();
+      if (game.effects.shield > 0) {
+        // Kalkan bir çarpmayı affeder
+        game.effects.shield = 0;
+        game.shakeT = 0.2;
+        bird.vy = -220;
+        sfxShieldBreak();
+      } else {
+        game.state = State.GameOver;
+        game.shakeT = 0.5;
+        sfxHit();
+      }
     }
 
     function collides() {
@@ -218,7 +268,7 @@
     }
   }
 
-  function draw() {
+  function draw(dt) {
     // Background gradient (fit canvas size)
     const w = canvas.width / dpr;
     const h = canvas.height / dpr;
@@ -249,7 +299,7 @@
     ctx.scale(scale, scale);
 
     // Parallax clouds
-    drawClouds();
+    drawClouds(dt);
 
     // Ground
     const gY = VIRTUAL_H - game.groundHeight;
@@ -279,6 +329,11 @@
       ctx.fillStyle = colors.pipeDark;
       ctx.fillRect(p.x + game.cfg.pipeWidth - 8, 0, 8, p.gapY);
       ctx.fillRect(p.x + game.cfg.pipeWidth - 8, bottomY, 8, (VIRTUAL_H - game.groundHeight) - bottomY);
+    }
+
+    // Power-ups
+    for (const u of game.powerUps) {
+      drawPU(u);
     }
 
     // Bird (shadow)
@@ -331,6 +386,8 @@
       ctx.font = '500 12px system-ui, sans-serif';
       ctx.textAlign = 'right';
       ctx.fillText('P: Duraklat', VIRTUAL_W - 16, 20);
+      // Active effects HUD
+      drawEffectsHUD();
     } else if (game.state === State.Ready) {
       drawBanner('Başlamak için tıkla/Space', `En iyi: ${game.best}`);
     } else if (game.state === State.Paused) {
@@ -389,10 +446,10 @@
     return { r: (bigint >> 16) & 255, g: (bigint >> 8) & 255, b: bigint & 255 };
   }
 
-  function drawClouds() {
+  function drawClouds(dt) {
     // spawn
-    game.sinceCloud += 1 / 60; // approx; visual only
-    const cloudEvery = 1.8;
+    game.sinceCloud += dt;
+    const cloudEvery = 2.2;
     if (game.sinceCloud >= cloudEvery) {
       game.sinceCloud = 0;
       const y = rand(40, 220);
@@ -403,7 +460,7 @@
     const cTop = 'rgba(255,255,255,0.95)';
     const cBot = 'rgba(255,255,255,0.75)';
     for (const c of game.clouds) {
-      c.x -= 30 * c.s;
+      c.x -= 10 * c.s * dt; // belirgin şekilde yavaşlatıldı (px/s)
       // cloud blob
       const g = ctx.createLinearGradient(0, c.y - 10, 0, c.y + 10);
       g.addColorStop(0, cTop); g.addColorStop(1, cBot);
@@ -444,6 +501,62 @@
   function sfxFlap() { beep(800, 'square', 0.06, 0.12); }
   function sfxScore() { beep(520, 'triangle', 0.08, 0.14); }
   function sfxHit() { beep(180, 'sawtooth', 0.18, 0.2); }
+  function sfxPickup() { beep(900, 'triangle', 0.07, 0.16); }
+  function sfxShieldBreak() { beep(320, 'square', 0.12, 0.2); }
+
+  function applyPowerUp(t) {
+    sfxPickup();
+    if (t === 'shield') game.effects.shield = 1;
+    else if (t === 'slow') game.effects.slow = 5.5;
+    else if (t === 'shrink') game.effects.shrink = 6.0;
+  }
+
+  function weightedPick(items) {
+    // items: [[value, weight], ...]
+    const total = items.reduce((a, [, w]) => a + w, 0);
+    let r = Math.random() * total;
+    for (const [v, w] of items) { if ((r -= w) <= 0) return v; }
+    return items[0][0];
+  }
+
+  function drawPU(u) {
+    ctx.save();
+    ctx.translate(u.x, u.y);
+    let fill = '#ffffff', edge = '#000000';
+    let txt = '';
+    if (u.t === 'shield') { fill = '#a7f3d0'; edge = '#10b981'; txt = 'S'; }
+    if (u.t === 'slow') { fill = '#bfdbfe'; edge = '#3b82f6'; txt = 'L'; }
+    if (u.t === 'shrink') { fill = '#fde68a'; edge = '#f59e0b'; txt = 'M'; }
+    ctx.fillStyle = fill; ctx.strokeStyle = edge;
+    roundRect(ctx, -u.r, -u.r, u.r * 2, u.r * 2, 6, true, true);
+    ctx.fillStyle = '#0b1020';
+    ctx.font = '700 12px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(txt, 0, 1);
+    ctx.restore();
+  }
+
+  function drawEffectsHUD() {
+    const items = [];
+    if (game.effects.shield > 0) items.push(['Kalkan', '']);
+    if (game.effects.slow > 0) items.push(['Yavaş', Math.ceil(game.effects.slow) + 's']);
+    if (game.effects.shrink > 0) items.push(['Mini', Math.ceil(game.effects.shrink) + 's']);
+    const x0 = 12, y0 = 14, h = 20, pad = 6;
+    let x = x0, y = y0;
+    ctx.textAlign = 'left';
+    for (const [label, sub] of items) {
+      const text = sub ? `${label} ${sub}` : label;
+      ctx.font = '600 12px system-ui, sans-serif';
+      const w = ctx.measureText(text).width + 12;
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+      roundRect(ctx, x, y, w, h, 8, true, true);
+      ctx.fillStyle = '#0b1020';
+      ctx.fillText(text, x + 6, y + 13);
+      y += h + pad;
+    }
+  }
 
   // RAF loop with delta time
   function loop() {
@@ -451,7 +564,7 @@
     const dt = Math.min(0.033, now - game.time); // clamp to avoid big jumps
     game.time = now;
     update(dt);
-    draw();
+    draw(dt);
     requestAnimationFrame(loop);
   }
   requestAnimationFrame(loop);
