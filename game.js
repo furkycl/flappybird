@@ -87,11 +87,13 @@
       pipes: [], // { x, gapY, gapH }
       sincePipe: 0,
       coins: [], // { x, y, r }
-      coinsTotal: 0,
+      coinsRun: 0,
+      walletCoins: Number(localStorage.getItem('flappyWallet') || 0),
       powerUps: [], // { x, y, t, r }
       sincePU: 0,
       nextPU: rand(7, 12),
-      effects: { shield: 0, slow: 0, shrink: 0 },
+      effects: { shield: 0, slow: 0, shrink: 0, iFrames: 0 },
+      lives: 3,
       combo: 0,
       maxCombo: 0,
       floaters: [], // { x, y, text, t, life }
@@ -101,7 +103,7 @@
       groundHeight,
       cfg,
       time: performance.now() / 1000,
-      shakeT: 0,
+      shake: { t: 0, dur: 0, amp: 0 },
       clouds: [],
       sinceCloud: 0,
       themeT: 0 // day-night cycle timer
@@ -117,6 +119,8 @@
   function flap() {
     if (game.state === State.Ready) {
       game.state = State.Playing;
+      // reset run coins at the moment the run starts
+      game.coinsRun = 0;
       game.bird.vy = game.cfg.jump;
       sfxFlap();
       return;
@@ -148,20 +152,72 @@
       game.themeT += 5;
     }
     if (e.code === 'KeyC') {
-      // cycle bird skin
-      game.skinIndex = (game.skinIndex + 1) % skins.length;
-      try { localStorage.setItem('flappySkin', String(game.skinIndex)); } catch {}
+      // change skin on Ready with 20 coin cost
+      if (game.state === State.Ready) {
+        if (game.walletCoins >= 20) {
+          game.walletCoins -= 20;
+          try { localStorage.setItem('flappyWallet', String(game.walletCoins)); } catch {}
+          game.skinIndex = (game.skinIndex + 1) % skins.length;
+          try { localStorage.setItem('flappySkin', String(game.skinIndex)); } catch {}
+          addFloater(game.bird.x, game.bird.y - 30, '-20 coin');
+          sfxCoin(); vibrate(20);
+        } else {
+          addFloater(game.bird.x, game.bird.y - 30, '20 coin gerekli');
+          vibrate(15);
+        }
+      }
     }
   });
-  canvas.addEventListener('mousedown', flap);
-  canvas.addEventListener('touchstart', (e) => { e.preventDefault(); flap(); }, { passive: false });
+  function toVirtual(clientX, clientY) {
+    const w = canvas.width / dpr;
+    const h = canvas.height / dpr;
+    const scale = Math.min(w / VIRTUAL_W, h / VIRTUAL_H);
+    const offX = (w - VIRTUAL_W * scale) / 2;
+    const offY = (h - VIRTUAL_H * scale) / 2;
+    const rect = canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) * (canvas.width / rect.width) / dpr;
+    const y = (clientY - rect.top) * (canvas.height / rect.height) / dpr;
+    return {
+      x: (x - offX) / scale,
+      y: (y - offY) / scale
+    };
+  }
+
+  function handlePointer(clientX, clientY) {
+    if (game.state === State.Ready) {
+      const p = toVirtual(clientX, clientY);
+      // kuşun üstüne tıklandıysa renk değiştir (20 coin)
+      const dx = p.x - game.bird.x, dy = p.y - game.bird.y;
+      if (dx * dx + dy * dy <= (game.bird.r * 1.3) ** 2) {
+        if (game.walletCoins >= 20) {
+          game.walletCoins -= 20;
+          try { localStorage.setItem('flappyWallet', String(game.walletCoins)); } catch {}
+          game.skinIndex = (game.skinIndex + 1) % skins.length;
+          try { localStorage.setItem('flappySkin', String(game.skinIndex)); } catch {}
+          addFloater(game.bird.x, game.bird.y - 30, '-20 coin');
+          sfxCoin(); vibrate(20);
+        } else {
+          addFloater(game.bird.x, game.bird.y - 30, '20 coin gerekli');
+          vibrate(15);
+        }
+        return; // Ready durumunda kuşa tıklama oyunu başlatmaz
+      }
+    }
+    flap();
+  }
+
+  canvas.addEventListener('mousedown', (e) => handlePointer(e.clientX, e.clientY));
+  canvas.addEventListener('touchstart', (e) => { e.preventDefault(); const t = e.changedTouches[0]; handlePointer(t.clientX, t.clientY); }, { passive: false });
 
   // Game loop
   function update(dt) {
+    // update shake timer always
+    if (game.shake && game.shake.dur > 0) {
+      game.shake.t = Math.min(game.shake.dur, game.shake.t + dt);
+    }
     if (game.state !== State.Playing) {
       // still update light background anim even when paused/over
       game.themeT += dt * 0.2;
-      if (game.shakeT > 0) game.shakeT = Math.max(0, game.shakeT - dt);
       return;
     }
 
@@ -173,6 +229,7 @@
     // Effects timers and application
     if (game.effects.slow > 0) game.effects.slow = Math.max(0, game.effects.slow - dt);
     if (game.effects.shrink > 0) game.effects.shrink = Math.max(0, game.effects.shrink - dt);
+    if (game.effects.iFrames > 0) game.effects.iFrames = Math.max(0, game.effects.iFrames - dt);
     bird.r = game.effects.shrink > 0 ? Math.round(bird.baseR * 0.75) : bird.baseR;
 
     // Difficulty scaling based on score (biraz yumuşatıldı)
@@ -241,7 +298,9 @@
       const dx = bird.x - c.x, dy = bird.y - c.y;
       const rr = (bird.r + c.r) * (bird.r + c.r);
       if (dx * dx + dy * dy <= rr) {
-        game.coinsTotal += 1;
+        game.coinsRun += 1;
+        game.walletCoins += 1;
+        try { localStorage.setItem('flappyWallet', String(game.walletCoins)); } catch {}
         addFloater(c.x, c.y - 12, '+1 coin');
         sfxCoin();
         vibrate(15);
@@ -286,18 +345,29 @@
       if (game.effects.shield > 0) {
         // Kalkan bir çarpmayı affeder
         game.effects.shield = 0;
-        game.shakeT = 0.2;
+        triggerShake(5, 0.3);
         bird.vy = -220;
         sfxShieldBreak();
+      } else if (game.effects.iFrames > 0) {
+        // Grace period aktifse yok say
       } else {
-        game.state = State.GameOver;
-        game.shakeT = 0.5;
-        sfxHit();
-        vibrate(60);
+        game.lives -= 1;
+        triggerShake(6, 0.8);
+        sfxHit(); vibrate(60);
+        if (game.lives <= 0) {
+          game.state = State.GameOver;
+          triggerShake(8, 5.0);
+        } else {
+          game.effects.iFrames = 1.2;
+          bird.vy = -260;
+          // güvenli aralığa kısaca hizala
+          bird.y = Math.max(bird.r + 6, Math.min(bird.y, VIRTUAL_H - groundHeight - bird.r - 6));
+        }
       }
     }
 
     function collides() {
+      if (game.effects.iFrames > 0) return false;
       // With ground or ceiling
       if (bird.y - bird.r < 0) return true;
       if (bird.y + bird.r > VIRTUAL_H - groundHeight) return true;
@@ -343,10 +413,12 @@
     const offX = (w - VIRTUAL_W * scale) / 2;
     const offY = (h - VIRTUAL_H * scale) / 2;
     ctx.save();
-    // screen shake
+    // screen shake with smooth decay
     let sx = 0, sy = 0;
-    if (game.shakeT > 0) {
-      const m = 6 * (game.shakeT / 0.5);
+    if (game.shake && game.shake.dur > 0 && game.shake.t < game.shake.dur) {
+      const p = 1 - (game.shake.t / game.shake.dur); // 1..0
+      const ease = p * p; // quadratic ease-out
+      const m = game.shake.amp * ease;
       sx = (Math.random() * 2 - 1) * m;
       sy = (Math.random() * 2 - 1) * m;
     }
@@ -451,12 +523,14 @@
       drawEffectsHUD();
       // Coins HUD (top-left under effects)
       drawCoinsHUD();
+      // Lives
+      drawLives();
     } else if (game.state === State.Ready) {
-      drawBanner('Başlamak için tıkla/Space', `En iyi: ${game.best}  —  Coin: ${game.coinsTotal}`, 'C: Kuş rengi değiştir');
+      drawBanner('Başlamak için tıkla/Space', `En iyi: ${game.best}  —  Cüzdan: ${game.walletCoins}`, 'Renk için kuşa tıkla (20 coin)');
     } else if (game.state === State.Paused) {
       drawBanner('Duraklatıldı', `Skor: ${game.score}`, 'Devam: P  —  Zıpla: Space');
     } else if (game.state === State.GameOver) {
-      drawBanner('Oyun Bitti', `Skor: ${game.score}  —  En iyi: ${game.best}`, `Max Kombo: ${game.maxCombo}  —  Coin: ${game.coinsTotal}`);
+      drawBanner('Oyun Bitti', `Skor: ${game.score}  —  En iyi: ${game.best}`, `Max Kombo: ${game.maxCombo}  —  Coin: ${game.coinsRun}`);
     }
 
     function drawBanner(title, subtitle, hint) {
@@ -495,6 +569,29 @@
     ctx.closePath();
     if (fill) ctx.fill();
     if (stroke) ctx.stroke();
+  }
+
+  function drawLives() {
+    const total = 3;
+    const x0 = VIRTUAL_W - 16, y0 = 36;
+    const gap = 18;
+    for (let i = 0; i < total; i++) {
+      const x = x0 - i * gap;
+      const alive = i < game.lives;
+      heart(x, y0, 8, alive ? '#ef4444' : '#d1d5db');
+    }
+  }
+
+  function heart(x, y, s, color) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, s);
+    ctx.bezierCurveTo(s, s + 4, s + 6, s - 6, 0, -s * 0.2);
+    ctx.bezierCurveTo(-6 - s, s - 6, -s, s + 4, 0, s);
+    ctx.fill();
+    ctx.restore();
   }
 
   function mixColor(a, b, t) {
@@ -585,7 +682,7 @@
   function drawCoinsHUD() {
     const x = 12, y = 14 + 3 * 26; // leave room under effects (approx)
     // bubble
-    const text = String(game.coinsTotal);
+    const text = String(game.coinsRun);
     ctx.font = '700 14px system-ui, sans-serif';
     const w = Math.max(54, ctx.measureText(text).width + 26);
     ctx.fillStyle = 'rgba(255,255,255,0.85)';
@@ -631,6 +728,10 @@
 
   function vibrate(ms) {
     try { if (navigator.vibrate) navigator.vibrate(ms); } catch {}
+  }
+
+  function triggerShake(amp = 6, dur = 0.5) {
+    game.shake = { amp, dur, t: 0 };
   }
 
   function applyPowerUp(t) {
